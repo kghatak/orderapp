@@ -99,16 +99,6 @@ function clip(value, max = 900) {
   return `${text.slice(0, max - 1)}…`;
 }
 
-function clipLines(value, max = 900) {
-  const text = String(value || '')
-    .replace(/\r\n/g, '\n')
-    .replace(/[ \t]{2,}/g, ' ')
-    .replace(/[ \t]*\n[ \t]*/g, '\n')
-    .trim();
-  if (text.length <= max) return text;
-  return `${text.slice(0, max - 1)}…`;
-}
-
 function itemsText(order, language = 'en') {
   const lines = (order?.items || []).map((item) => {
     const name = blank(item?.name);
@@ -122,7 +112,7 @@ function itemsText(order, language = 'en') {
     return `${booking} — ${qty} — ${formatInr(item?.amount)}`;
   });
   const empty = language === 'hi' ? 'कोई आइटम नहीं' : 'No items';
-  return clipLines(lines.length ? lines.join('\n') : empty);
+  return clip(lines.length ? lines.join('. ') : empty);
 }
 
 function sharedFields(order, language = 'en') {

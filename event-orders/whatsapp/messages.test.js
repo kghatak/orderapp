@@ -43,9 +43,9 @@ test('the new-order message lists each item with its date', () => {
       { name: 'Ladoo', quantity: 2, unit: 'Kg', amount: 200, date: '2026-11-27', timeSlot: 'Evening' },
     ],
   });
-  const [firstLine, secondLine] = twoItems.params.items.split('\n');
-  assert.match(firstLine, /Chena Toast on /);
-  assert.match(secondLine, /Ladoo on /);
+  assert.match(twoItems.params.items, /Chena Toast on /);
+  assert.match(twoItems.params.items, /Ladoo on /);
+  assert.equal(twoItems.params.items.includes('\n'), false);
   assert.equal(message.params.place, 'Pehowa');
   assert.match(message.params.payment, /Balance/);
   assert.equal(message.language, 'en');
