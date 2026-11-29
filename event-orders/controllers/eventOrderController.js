@@ -48,10 +48,14 @@ function present(doc) {
 }
 
 function actorFrom(req) {
-  return {
-    userId: req.adminUser.userId,
-    name: req.adminUser.name,
-  };
+  if (req.adminUser) {
+    return {
+      userId: req.adminUser.userId,
+      name: req.adminUser.name,
+    };
+  }
+  const userId = String(req.headers['x-user-id'] || '').trim();
+  return { userId, name: userId || 'Admin' };
 }
 
 function plain(value) {
