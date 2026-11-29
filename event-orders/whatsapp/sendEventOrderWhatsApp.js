@@ -12,9 +12,13 @@ async function deliver(phones, template, params, language = 'en') {
       ? await sendWhatsAppTemplate(phones[0], template, params, language)
       : await sendWhatsAppTemplateBulk(phones, template, params, language);
     if (!result?.ok) {
-      return { ok: false, error: result?.error || 'WhatsApp was not sent.' };
+      return { ok: false, error: result?.error || 'WhatsApp was not sent.', requestId: '' };
     }
-    return { ok: true, error: '' };
+    return {
+      ok: true,
+      error: '',
+      requestId: String(result.data?.request_id || result.data?.requestId || ''),
+    };
   } catch (err) {
     return { ok: false, error: err?.message || 'WhatsApp was not sent.' };
   }
@@ -30,6 +34,7 @@ export async function sendCustomerOrderCreated(order) {
     status: result.ok ? 'sent' : 'failed',
     sentAt: result.ok ? new Date() : null,
     errorMessage: result.error || '',
+    providerMessageId: result.requestId || '',
     reply: '',
     repliedAt: null,
     replyMessageId: '',

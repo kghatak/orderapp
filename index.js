@@ -49,6 +49,7 @@ import { brandForTenantCode } from './super-admin/tenantBrand.js';
 import eventOrderRoutes from './event-orders/routes/eventOrderRoutes.js';
 import { connectEventOrderMongo, isEventOrderMongoConnected } from './event-orders/config/eventOrderDb.js';
 import { startEventOrderReminderCron } from './event-orders/jobs/eventOrderReminderCron.js';
+import { startEventOrderReplyPoller } from './event-orders/whatsapp/customerReply.js';
 
 // --- Gemini Setup ---
 //import { GoogleGenerativeAI, HarmCategory, HarmBlockThreshold } from '@google/generative-ai';
@@ -103,6 +104,7 @@ startRequestTelemetry();
 await connectOutletPortalMongo(); // Separate DB connection for outlet portal (OUTLET_PORTAL_MONGODB_URI)
 await connectEventOrderMongo(); // Separate database for event orders (default name event_orders)
 startEventOrderReminderCron();
+startEventOrderReplyPoller();
 
 app.get('/tenant-features', tenantMiddleware, async (req, res) => {
   try {

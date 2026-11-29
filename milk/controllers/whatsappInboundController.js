@@ -167,7 +167,16 @@ const processInboundPayload = async (payload) => {
 
   if (message) {
     try {
-      await handleEventOrderCustomerReply({ phone, message, messageUuid });
+      const replyResult = await handleEventOrderCustomerReply({
+        phone,
+        message,
+        messageUuid,
+        requestId: payload.requestId || payload.request_id || '',
+        receivedAt,
+      });
+      if (replyResult?.matched) {
+        console.log(`Event order reply ${replyResult.orderId || ''}: ${replyResult.duplicate ? 'duplicate' : replyResult.status || 'updated'}`);
+      }
     } catch (err) {
       console.error('Event order WhatsApp reply failed:', err);
     }
