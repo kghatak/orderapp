@@ -9,8 +9,8 @@ import {
 async function deliver(phones, template, params, language = 'en') {
   try {
     const result = phones.length === 1
-      ? await sendWhatsAppTemplate(phones[0], template, params, language, { preserveNewlines: true })
-      : await sendWhatsAppTemplateBulk(phones, template, params, language, { preserveNewlines: true });
+      ? await sendWhatsAppTemplate(phones[0], template, params, language)
+      : await sendWhatsAppTemplateBulk(phones, template, params, language);
     if (!result?.ok) {
       return { ok: false, error: result?.error || 'WhatsApp was not sent.' };
     }
