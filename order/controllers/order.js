@@ -12,6 +12,127 @@ import { isMissingIndexError, readPage, warnMissingIndex } from '../../util/tena
 import { nextTenantCounter } from '../../util/tenantCounter.js';
 import { deleteMirroredOrders, mirrorFirestoreOrder } from '../services/orderMongoMirror.js';
 
+function formatAuditQty(value) {
+  const amount = Number(value);
+  if (!Number.isFinite(amount)) return String(value ?? '');
+  return String(Math.round(amount * 1000) / 1000);
+}
+
+function auditItemLabel(item) {
+  return String(item?.name || item?.productId || 'Item').trim() || 'Item';
+}
+
+function clipAuditDetail(text) {
+  const value = String(text || '').trim();
+  return value.length > 2000 ? `${value.slice(0, 1997)}...` : value;
+}
+
+function nextOrderAudit(existing, entry) {
+  const audit = Array.isArray(existing) ? existing.slice(-99) : [];
+  audit.push(entry);
+  return audit;
+}
+
+function orderAuditEntry(actor, action, detail) {
+  return {
+    action,
+    at: admin.firestore.Timestamp.now(),
+    userId: actor?.userId || '',
+    name: actor?.name || 'Admin',
+    detail: clipAuditDetail(detail),
+  };
+}
+
+function auditText(value) {
+  const text = String(value ?? '').trim();
+  return text || '—';
+}
+
+function formatAuditDate(value) {
+  if (!value) return '—';
+  const date = typeof value.toDate === 'function' ? value.toDate() : new Date(value);
+  if (Number.isNaN(date.getTime())) return auditText(value);
+  return date.toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
+function changedLine(label, from, to) {
+  const left = auditText(from);
+  const right = auditText(to);
+  if (left === right) return '';
+  return `${label}: ${left} → ${right}.`;
+}
+
+function itemChangeLines(previousItems, nextItems) {
+  const previous = new Map((previousItems || []).map((item) => [item.productId, item]));
+  const next = new Map((nextItems || []).map((item) => [item.productId, item]));
+  const lines = [];
+  for (const [, before] of previous) {
+    const after = next.get(before.productId);
+    const name = auditItemLabel(before);
+    if (!after) {
+      lines.push(`${name} removed. Previous quantity was ${formatAuditQty(before.quantity)}.`);
+      continue;
+    }
+    const qty = changedLine(`${name} quantity`, formatAuditQty(before.quantity), formatAuditQty(after.quantity));
+    if (qty) lines.push(qty);
+    const price = changedLine(`${name} price`, formatAuditQty(before.price), formatAuditQty(after.price));
+    if (price) lines.push(price);
+    const gst = changedLine(`${name} GST`, formatAuditQty(before.gst || 0), formatAuditQty(after.gst || 0));
+    if (gst) lines.push(gst);
+    const discount = changedLine(
+      `${name} discount`,
+      `${formatAuditQty(before.discountPercentage || 0)}%`,
+      `${formatAuditQty(after.discountPercentage || 0)}%`,
+    );
+    if (discount) lines.push(discount);
+    const hsn = changedLine(`${name} HSN`, before.hsn_sac_code, after.hsn_sac_code);
+    if (hsn) lines.push(hsn);
+  }
+  for (const [, after] of next) {
+    if (!previous.has(after.productId)) {
+      lines.push(`${auditItemLabel(after)} added. Quantity ${formatAuditQty(after.quantity)}.`);
+    }
+  }
+  return lines;
+}
+
+function quantityChangeLines(previousItems, nextItems) {
+  return itemChangeLines(previousItems, nextItems);
+}
+
+function createdOrderDetail(items) {
+  const parts = (items || []).map((item) => `${auditItemLabel(item)} ${formatAuditQty(item.quantity)}`);
+  return parts.length ? `Created. ${parts.join(', ')}.` : 'Created.';
+}
+
+async function orderActor(db, req) {
+  const userId = String(req.headers['x-user-id'] || '').trim();
+  if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(userId)) {
+    return { userId: '', name: 'Admin' };
+  }
+  try {
+    let doc = await db.collection('users').doc(userId).get();
+    if (!doc.exists) {
+      const snap = await db.collection('users').where('userId', '==', userId).limit(1).get();
+      doc = snap.empty ? null : snap.docs[0];
+    }
+    if (!doc || !doc.exists) return { userId, name: userId };
+    const data = doc.data() || {};
+    return {
+      userId: doc.id,
+      name: String(data.name || data.phoneNumber || userId).slice(0, 80),
+    };
+  } catch (err) {
+    console.error('Order audit user lookup failed:', err.message);
+    return { userId, name: userId };
+  }
+}
+
 const ensureOrderTenant = async (db, req, res, orderId) => {
   const orderRef = db.collection('orders').doc(orderId);
   const orderDoc = await orderRef.get();
@@ -153,6 +274,8 @@ export const createOrder = async (req, res) => {
     const parentOrderId = await getNextOrderId(db, req.tenantId);
     orderData['parent orderId'] = parentOrderId;
     orderData.tenantId = req.tenantId;
+    const actor = await orderActor(db, req);
+    orderData.audit = [orderAuditEntry(actor, 'created', createdOrderDetail(orderData.items))];
     
     // Add server timestamps
     orderData['Created at'] = admin.firestore.FieldValue.serverTimestamp();
@@ -329,6 +452,7 @@ export const patchOrder = async (req, res) => {
     }
     const currentStatus = orderDataBefore.status || 'pending';
     const orderTotalAmountBefore = orderDataBefore['total amount'] || 0;
+    const actor = await orderActor(db, req);
     let mirrorData = null;
 
     await db.runTransaction(async (transaction) => {
@@ -397,6 +521,26 @@ export const patchOrder = async (req, res) => {
       // Handle narration update if provided (optional field)
       if (narration !== undefined) {
         updateData.narration = narration;
+      }
+
+      const auditLines = [];
+      if (newStatus && newStatus !== (orderData.status || 'pending')) {
+        auditLines.push(`Status: ${orderData.status || 'pending'} → ${newStatus}.`);
+      }
+      if (vehicleNumber !== undefined) {
+        const line = changedLine('Vehicle number', orderData.vehicleNumber, vehicleNumber.trim());
+        if (line) auditLines.push(line);
+      }
+      if (invoiceDate !== undefined) {
+        const line = changedLine('Invoice date', formatAuditDate(orderData.invoiceDate), formatAuditDate(invoiceDate));
+        if (line) auditLines.push(line);
+      }
+      if (narration !== undefined) {
+        const line = changedLine('Narration', orderData.narration, narration);
+        if (line) auditLines.push(line);
+      }
+      if (auditLines.length) {
+        updateData.audit = nextOrderAudit(orderData.audit, orderAuditEntry(actor, 'updated', auditLines.join('\n')));
       }
 
       transaction.update(orderRef, updateData);
@@ -517,6 +661,22 @@ export const putOrder = async (req, res) => {
       return;
     }
     orderData.tenantId = req.tenantId;
+    const previous = existingOrder.data();
+    const quantityLines = [
+      ...itemChangeLines(previous.items, orderData.items),
+      changedLine('Outlet', previous.outlet, orderData.outlet),
+      changedLine('Delivery address', previous['delivery address'], orderData['delivery address']),
+      changedLine('Vehicle number', previous.vehicleNumber, orderData.vehicleNumber),
+      changedLine('Invoice date', formatAuditDate(previous.invoiceDate), formatAuditDate(orderData.invoiceDate)),
+      changedLine('Remarks', previous.remarks, orderData.remarks),
+    ].filter(Boolean);
+    if (quantityLines.length) {
+      const actor = await orderActor(db, req);
+      orderData.audit = nextOrderAudit(
+        previous.audit,
+        orderAuditEntry(actor, 'updated', quantityLines.join('\n')),
+      );
+    }
     
     orderData.updatedAt = admin.firestore.FieldValue.serverTimestamp();
 
@@ -568,6 +728,7 @@ export const addItemsToOrder = async (req, res) => {
     }
 
     const orderRef = db.collection('orders').doc(orderId);
+    const actor = await orderActor(db, req);
     
     await db.runTransaction(async (transaction) => {
       // STEP 1: READ ALL DOCUMENTS FIRST
@@ -656,12 +817,16 @@ export const addItemsToOrder = async (req, res) => {
       const newTotalAmount = (orderData['total amount'] || 0) + additionalTotalAmount;
       const newPendingAmount = newTotalAmount - (orderData.paidAmount || 0);
 
+      const addedLines = quantityChangeLines(currentItems, updatedItems);
       transaction.update(orderRef, {
         items: updatedItems,
         'total amount': newTotalAmount,
         pendingAmount: newPendingAmount,
         'item_count': updatedItems.length,
         isPartialAccepted: true,
+        ...(addedLines.length
+          ? { audit: nextOrderAudit(orderData.audit, orderAuditEntry(actor, 'quantity', addedLines.join('\n'))) }
+          : {}),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
 
@@ -707,6 +872,7 @@ export const removeProductsFromOrder = async (req, res) => {
     if (!(await ensureOrderTenant(db, req, res, orderId))) return;
 
     const orderRef = db.collection('orders').doc(orderId);
+    const actor = await orderActor(db, req);
     
     await db.runTransaction(async (transaction) => {
       // Check if order exists
@@ -744,13 +910,16 @@ export const removeProductsFromOrder = async (req, res) => {
         totalAmount += itemTotalAfterDiscount;
       });
 
-      // Update the order
+      const removedLines = quantityChangeLines(currentItems, updatedItems);
       transaction.update(orderRef, {
         items: updatedItems,
         'total amount': totalAmount,
         pendingAmount: totalAmount - (orderData.paidAmount || 0),
         item_count: updatedItems.length,
         isPartialAccepted: true,
+        ...(removedLines.length
+          ? { audit: nextOrderAudit(orderData.audit, orderAuditEntry(actor, 'quantity', removedLines.join('\n'))) }
+          : {}),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
 
@@ -784,12 +953,20 @@ export const removeProductsFromOrder = async (req, res) => {
 };
 
 // Get all orders with pagination for Refine framework
+function orderMatchesSearch(data, q) {
+  const needle = String(q || '').trim().toLowerCase().replace(/^#/, '');
+  if (!needle) return true;
+  const orderId = String(data['parent orderId'] || data.orderId || '').toLowerCase();
+  const outlet = String(data.outlet || data.outletName || '').toLowerCase();
+  return orderId.includes(needle) || outlet.includes(needle);
+}
+
 export const getAllOrders = async (req, res) => {
   if (!validateTenantId(req, res)) return;
 
   try {
     const db = getFirestoreDB();
-    let { _start = 0, _end = 10, outletId, from, to } = req.query;
+    let { _start = 0, _end = 10, outletId, from, to, q } = req.query;
     _start = parseInt(_start);
     _end = parseInt(_end);
     const limit = Math.max(0, _end - _start);
@@ -811,6 +988,16 @@ export const getAllOrders = async (req, res) => {
           if (!isNaN(toDate.getTime())) {
             indexed = indexed.where('Created at', '<=', admin.firestore.Timestamp.fromDate(toDate));
           }
+        }
+        if (q && String(q).trim()) {
+          const snapshot = await indexed.orderBy('Created at', 'desc').limit(5000).get();
+          const matched = snapshot.docs.filter((doc) => orderMatchesSearch(doc.data(), q));
+          const pageDocs = matched.slice(_start, _start + pageSize);
+          const orders = pageDocs.map((doc) => ({ id: doc.id, ...doc.data() }));
+          res.set('X-Total-Count', matched.length.toString());
+          res.set('Access-Control-Expose-Headers', 'X-Total-Count');
+          res.status(200).json(orders);
+          return;
         }
         const page = await readPage(indexed, {
           orderField: 'Created at',
@@ -868,6 +1055,7 @@ export const getAllOrders = async (req, res) => {
 
     const tenantOrders = totalSnapshot.docs
       .filter((doc) => belongsToTenant(doc.data().tenantId, req.tenantId))
+      .filter((doc) => orderMatchesSearch(doc.data(), q))
       .sort((a, b) => createdAtMillis(b.data()) - createdAtMillis(a.data()));
 
     const totalCount = tenantOrders.length;
@@ -903,6 +1091,7 @@ export const updateOrderQuantities = async (req, res) => {
     if (!(await ensureOrderTenant(db, req, res, orderId))) return;
 
     const orderRef = db.collection('orders').doc(orderId);
+    const actor = await orderActor(db, req);
     
     await db.runTransaction(async (transaction) => {
       const orderDoc = await transaction.get(orderRef);
@@ -979,13 +1168,16 @@ export const updateOrderQuantities = async (req, res) => {
         }
       });
 
-      // Update the order
+      const quantityLines = quantityChangeLines(currentItems, updatedItems);
       transaction.update(orderRef, {
         items: updatedItems,
         'total amount': totalAmount,
         pendingAmount: totalAmount - (orderData.paidAmount || 0),
         item_count: updatedItems.length,
         isPartialAccepted: true,
+        ...(quantityLines.length
+          ? { audit: nextOrderAudit(orderData.audit, orderAuditEntry(actor, 'quantity', quantityLines.join('\n'))) }
+          : {}),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
     });
@@ -1064,6 +1256,7 @@ export const addUtensilsToOrder = async (req, res) => {
     if (!(await ensureOrderTenant(db, req, res, orderId))) return;
 
     const orderRef = db.collection('orders').doc(orderId);
+    const actor = await orderActor(db, req);
     
     await db.runTransaction(async (transaction) => {
       // STEP 1: READ ALL DOCUMENTS FIRST
@@ -1166,8 +1359,12 @@ export const addUtensilsToOrder = async (req, res) => {
         totalUtensilsCount: updatedUtensils.length 
       });
       
+      const utensilLines = processedUtensils.map((item) => `${item.name} assigned, quantity ${formatAuditQty(item.usedQuantity)}.`);
       transaction.update(orderRef, {
         utensilsUsed: updatedUtensils,
+        ...(utensilLines.length
+          ? { audit: nextOrderAudit(orderData.audit, orderAuditEntry(actor, 'utensil', utensilLines.join('\n'))) }
+          : {}),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
     });
@@ -1212,6 +1409,7 @@ export const deliverOrder = async (req, res) => {
     if (!(await ensureOrderTenant(db, req, res, orderId))) return;
 
     const orderRef = db.collection('orders').doc(orderId);
+    const actor = await orderActor(db, req);
     
     let deliveredOrderData = null;
     await db.runTransaction(async (transaction) => {
@@ -1297,11 +1495,15 @@ export const deliverOrder = async (req, res) => {
         ? [...orderData.statusHistory, historyEntry]
         : [historyEntry];
 
-      // Update order status to delivered and set deliveredDate
+      const deliveryLines = [
+        `Status: ${orderData.status || 'dispatched'} → delivered.`,
+        ...utensilRefs.map(({ utensil, utensilData }) => `${utensil.name}: delivered quantity ${formatAuditQty(utensilData.usedQuantity)}.`),
+      ];
       transaction.update(orderRef, {
         status: 'delivered',
         deliveredDate: deliveredTimestamp,
         statusHistory: updatedHistory,
+        audit: nextOrderAudit(orderData.audit, orderAuditEntry(actor, 'status', deliveryLines.join('\n'))),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
     });
@@ -1407,6 +1609,14 @@ export const autoDeliverOpenOrders = async (req, res) => {
           status: 'delivered',
           deliveredDate: data.deliveredDate || deliveredTimestamp,
           statusHistory: updatedHistory,
+          audit: nextOrderAudit(
+            data.audit,
+            orderAuditEntry(
+              { userId: '', name: 'System' },
+              'status',
+              `Status: ${fromStatus} → delivered. Delivered automatically at 11:00 PM.`,
+            ),
+          ),
           autoDelivered: true,
           deliveredBy: 'auto-11pm',
           autoDeliveredAt: deliveredTimestamp,
@@ -1503,6 +1713,7 @@ export const restoreUtensils = async (req, res) => {
     if (!(await ensureOrderTenant(db, req, res, orderId))) return;
 
     const orderRef = db.collection('orders').doc(orderId);
+    const actor = await orderActor(db, req);
     
     await db.runTransaction(async (transaction) => {
       // STEP 1: READ ALL DOCUMENTS FIRST
@@ -1600,13 +1811,24 @@ export const restoreUtensils = async (req, res) => {
         };
       }).filter(utensil => utensil !== null);
       
-      console.log('Updating order utensils after restoration:', { 
-        currentUtensilsCount: currentUtensils.length, 
-        updatedUtensilsCount: updatedUtensils.length 
-      });
+      const restoreLines = [];
+      for (const assigned of currentUtensils) {
+        const restoreUtensil = utensils.find((item) => item.utensilId === assigned.utensilId);
+        if (!restoreUtensil) continue;
+        const name = assigned.name || restoreUtensil.utensilId;
+        const beforeQty = assigned.usedQuantity || assigned.quantity || 0;
+        if (restoreUtensil.usedQuantity >= beforeQty) {
+          restoreLines.push(`${name} returned. Previous quantity was ${formatAuditQty(beforeQty)}.`);
+        } else {
+          restoreLines.push(`${name} quantity: ${formatAuditQty(beforeQty)} → ${formatAuditQty(beforeQty - restoreUtensil.usedQuantity)}.`);
+        }
+      }
       
       transaction.update(orderRef, {
         utensilsUsed: updatedUtensils,
+        ...(restoreLines.length
+          ? { audit: nextOrderAudit(orderData.audit, orderAuditEntry(actor, 'utensil', restoreLines.join('\n'))) }
+          : {}),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
     });
@@ -1650,6 +1872,7 @@ export const updateOrderUtensilQuantity = async (req, res) => {
     if (!(await ensureOrderTenant(db, req, res, orderId))) return;
 
     const orderRef = db.collection('orders').doc(orderId);
+    const actor = await orderActor(db, req);
     
     await db.runTransaction(async (transaction) => {
       // Check if order exists
@@ -1715,8 +1938,17 @@ export const updateOrderUtensilQuantity = async (req, res) => {
         usedQuantity: usedQuantity
       };
       
+      const utensilName = currentUtensil.name || utensil.name || utensilId;
       transaction.update(orderRef, {
         utensilsUsed: updatedUtensils,
+        audit: nextOrderAudit(
+          orderData.audit,
+          orderAuditEntry(
+            actor,
+            'utensil',
+            `${utensilName} quantity: ${formatAuditQty(currentQuantity)} → ${formatAuditQty(usedQuantity)}.`,
+          ),
+        ),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
     });
@@ -1749,6 +1981,7 @@ export const removeUtensilFromOrder = async (req, res) => {
     if (!(await ensureOrderTenant(db, req, res, orderId))) return;
 
     const orderRef = db.collection('orders').doc(orderId);
+    const actor = await orderActor(db, req);
     
     await db.runTransaction(async (transaction) => {
       // Check if order exists
@@ -1789,8 +2022,17 @@ export const removeUtensilFromOrder = async (req, res) => {
       // Remove the utensil from the order
       const updatedUtensils = currentUtensils.filter((_, index) => index !== utensilIndex);
       
+      const removedName = utensilToRemove.name || utensil.name || utensilId;
       transaction.update(orderRef, {
         utensilsUsed: updatedUtensils,
+        audit: nextOrderAudit(
+          orderData.audit,
+          orderAuditEntry(
+            actor,
+            'utensil',
+            `${removedName} removed. Previous quantity was ${formatAuditQty(quantityToRestore)}.`,
+          ),
+        ),
         updatedAt: admin.firestore.FieldValue.serverTimestamp(),
       });
     });
