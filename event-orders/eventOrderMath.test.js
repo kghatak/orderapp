@@ -203,6 +203,11 @@ test('referred by is required and each item needs a time of day', () => {
     { name: 'Ladoo', quantity: 1, unit: 'Kg', rate: 10, date: '2026-12-01', timeSlot: 'Morning' },
   ], { now: new Date('2026-11-01T00:00:00.000Z') });
   assert.equal(items[0].timeSlot, 'Morning');
+  assert.equal(items[0].deliveryLocation, 'Home');
+  const palace = normalizeItems([
+    { name: 'Ladoo', quantity: 1, unit: 'Kg', rate: 10, date: '2026-12-01', timeSlot: 'Morning', deliveryLocation: 'Palace' },
+  ], { now: new Date('2026-11-01T00:00:00.000Z') });
+  assert.equal(palace[0].deliveryLocation, 'Palace');
   assert.throws(
     () => normalizeItems([
       { name: 'Ladoo', quantity: 1, unit: 'Kg', rate: 10, date: '2026-12-01', timeSlot: 'Night' },
