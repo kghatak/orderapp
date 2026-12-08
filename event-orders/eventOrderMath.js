@@ -23,6 +23,7 @@ export const REMINDER_ACTIVE_STATUSES = ['Confirmed', 'Preparing', 'Ready'];
 
 export const PAYMENT_MODES = ['Cash', 'UPI', 'Bank Transfer', 'Other'];
 export const ITEM_TIME_SLOTS = ['Morning', 'Afternoon', 'Evening'];
+export const DELIVERY_LOCATIONS = ['Home', 'Palace'];
 export const REMINDER_STATUSES = [
   'scheduled',
   'passed',
@@ -375,6 +376,11 @@ export function normalizeItems(rawItems, { previousItems = [], now = new Date() 
       ITEM_TIME_SLOTS,
       `${label} time must be Morning, Afternoon, or Evening.`,
     );
+    const deliveryLocation = assertEnum(
+      cleanText(raw?.deliveryLocation, 20) || 'Home',
+      DELIVERY_LOCATIONS,
+      `${label} delivery location must be Home or Palace.`,
+    );
     return {
       productId,
       name,
@@ -385,6 +391,7 @@ export function normalizeItems(rawItems, { previousItems = [], now = new Date() 
       amount: roundMoney(quantity * rate),
       date,
       timeSlot,
+      deliveryLocation,
       custom: !productId,
     };
   });
@@ -482,10 +489,17 @@ function describeItemChanges(beforeItems, afterItems) {
     const nextOffer = itemOffer(next);
     const prevWhen = itemWhen(prev);
     const nextWhen = itemWhen(next);
-    if (prevName === nextName && prevOffer === nextOffer && prevWhen === nextWhen) return;
+    const prevPlace = cleanText(prev?.deliveryLocation, 20) || 'Home';
+    const nextPlace = cleanText(next?.deliveryLocation, 20) || 'Home';
+    if (prevName === nextName && prevOffer === nextOffer && prevWhen === nextWhen && prevPlace === nextPlace) return;
     const nextLabel = prevName === nextName ? nextOffer : `${nextName}, ${nextOffer}`;
     const when = prevWhen === nextWhen ? '' : ` (${prevWhen || 'no date'} → ${nextWhen || 'no date'})`;
-    lines.push(`${prevName}: ${prevOffer} → ${nextLabel}.${when ? when : ''}`);
+    if (prevOffer !== nextOffer || prevName !== nextName || prevWhen !== nextWhen) {
+      lines.push(`${prevName}: ${prevOffer} → ${nextLabel}.${when ? when : ''}`);
+    }
+    if (prevPlace !== nextPlace) {
+      lines.push(`${prevName} delivery location: ${prevPlace} → ${nextPlace}.`);
+    }
   });
   before.forEach((item, index) => {
     if (!used.has(index)) lines.push(`Removed ${cleanText(item?.name, 200)}, ${itemOffer(item)}.`);

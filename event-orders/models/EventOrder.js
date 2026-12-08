@@ -21,6 +21,7 @@ const itemSchema = new mongoose.Schema({
   amount: { type: Number, required: true },
   date: { type: String, default: '' },
   timeSlot: { type: String, default: '' },
+  deliveryLocation: { type: String, default: 'Home' },
   custom: { type: Boolean, default: false },
 }, { _id: false });
 
