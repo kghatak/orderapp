@@ -127,6 +127,37 @@ const generateTransferId = async (db) => {
   return `TRF${nextCount.toString().padStart(4, '0')}`;
 };
 
+const YMD_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+const resolveTransferDateKey = (value) => {
+  const today = getTodayIstDateStr();
+  const raw = String(value || '').trim();
+  if (!raw) return today;
+  if (!YMD_DATE_REGEX.test(raw)) return null;
+  const [year, month, day] = raw.split('-').map(Number);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const earliest = shiftCalendarDate(today, -15);
+  if (raw < earliest || raw > today) return null;
+  return raw;
+};
+
+const shiftCalendarDate = (dateStr, days) => {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  date.setUTCDate(date.getUTCDate() + days);
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+};
+
 const recastOutletsFromDate = async (db, outletIds, fromDateKey) => {
   const today = getTodayIstDateStr();
   const fromDate = fromDateKey < today ? fromDateKey : today;
@@ -157,6 +188,7 @@ export const createOutletPaymentTransfer = async (req, res) => {
       toOutletName,
       amount,
       remarks = '',
+      transferDate,
       createdBy,
       performedBy,
       performedById,
@@ -184,7 +216,13 @@ export const createOutletPaymentTransfer = async (req, res) => {
       });
     }
 
-    const transferDateKey = getTodayIstDateStr();
+    const transferDateKey = resolveTransferDateKey(transferDate);
+    if (!transferDateKey) {
+      return res.status(400).json({
+        success: false,
+        message: 'Transfer date must be today or within the previous 15 days.',
+      });
+    }
 
     const fromOutletRef = db.collection('outlets').doc(fromOutletId);
     const toOutletRef = db.collection('outlets').doc(toOutletId);
