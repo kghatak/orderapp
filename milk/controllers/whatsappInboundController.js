@@ -2,6 +2,7 @@ import { Supplier } from '../models/Supplier.js';
 import { SupplierWhatsAppReply } from '../models/SupplierWhatsAppReply.js';
 import { phoneMatchVariants } from '../../util/whatsapp.js';
 import { handleEventOrderCustomerReply } from '../../event-orders/whatsapp/customerReply.js';
+import { handleDailyHeadReportReply } from '../../daily-head-report/reply.js';
 import { mongoTenantFilter, withMongoTenant } from '../../util/tenantMiddleware.js';
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -166,6 +167,21 @@ const processInboundPayload = async (payload) => {
   const messageUuid = extractUuid(payload);
 
   if (message) {
+    try {
+      const headReply = await handleDailyHeadReportReply({
+        phone,
+        message,
+        messageUuid,
+        receivedAt,
+      });
+      if (headReply?.matched) {
+        console.log(`Daily head report reply ${headReply.reportDate || ''}: ${headReply.duplicate ? 'duplicate' : headReply.action || 'updated'}`);
+        return { stored: 1, matched: true, headReport: true, dateKey };
+      }
+    } catch (err) {
+      console.error('Daily head report WhatsApp reply failed:', err);
+    }
+
     try {
       const replyResult = await handleEventOrderCustomerReply({
         phone,

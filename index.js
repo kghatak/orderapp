@@ -29,6 +29,7 @@ import outletProductsRoutes from './outlet-portal/routes/outletProductsRoutes.js
 import wastageRoutes from './outlet-portal/routes/wastageRoutes.js';
 import dashboardRoutes from './outlet-portal/routes/dashboardRoutes.js';
 import { startDashboardSnapshotCron } from './outlet-portal/jobs/dashboardSnapshotCron.js';
+import { startDailyHeadReportCron } from './daily-head-report/jobs/dailyHeadReportCron.js';
 import chatRoutes from './order/routes/chatRoutes.js';
 import milkAuthRoutes from './milk/routes/milkAuthRoutes.js';
 import supplierRoutes from './milk/routes/supplierRoutes.js';
@@ -300,3 +301,4 @@ const startServer = () => {
 
 startServer();
 startDashboardSnapshotCron();
+startDailyHeadReportCron();
