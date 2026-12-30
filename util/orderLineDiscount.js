@@ -2,7 +2,7 @@
  * Line discount for an order item.
  * A positive percentage sent by the client is kept.
  * Zero or a missing percentage uses the outlet discount for that product icon
- * (sweet, ghee, namkeen, milk, sweet_box). Outlet values may be numbers or numeric strings.
+ * (sweet, ghee, namkeen, milk, sweet_box, bhaji). Outlet values may be numbers or numeric strings.
  */
 export function resolveOrderLineDiscount({
   requestedPercentage,

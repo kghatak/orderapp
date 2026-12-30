@@ -44,12 +44,13 @@ export const createProduct = async (req, res) => {
       'Sweets/Desserts', 
       'Ghee Products',
       'Specialty Items',
-      'Savory Snacks'
+      'Savory Snacks',
+      'Bhaji Sweets'
     ];
     
     if (!validCategories.includes(category)) {
       return res.status(400).json({ 
-        error: 'Invalid category. Must be one of: Dairy Product, Sweets/Desserts, Ghee Products, Specialty Items, Savory Snacks' 
+        error: 'Invalid category. Must be one of: Dairy Product, Sweets/Desserts, Ghee Products, Specialty Items, Savory Snacks, Bhaji Sweets' 
       });
     }
 
@@ -360,12 +361,13 @@ export const updateProduct = async (req, res) => {
         'Sweets/Desserts', 
         'Ghee Products',
         'Specialty Items',
-        'Savory Snacks'
+        'Savory Snacks',
+        'Bhaji Sweets'
       ];
       
       if (!validCategories.includes(category)) {
         return res.status(400).json({ 
-          error: 'Invalid category. Must be one of: Dairy Product, Sweets/Desserts, Ghee Products, Specialty Items, Savory Snacks' 
+          error: 'Invalid category. Must be one of: Dairy Product, Sweets/Desserts, Ghee Products, Specialty Items, Savory Snacks, Bhaji Sweets' 
         });
       }
       updateData.category = category;
@@ -387,6 +389,9 @@ export const updateProduct = async (req, res) => {
           break;
         case 'Savory Snacks':
           icon = 'namkeen';
+          break;
+        case 'Bhaji Sweets':
+          icon = 'bhaji';
           break;
         default:
           icon = 'sweet'; // default fallback
@@ -421,10 +426,10 @@ export const updateProduct = async (req, res) => {
     // Validate and update icon (if provided directly)
     if (icon !== undefined && !category) {
       // Only allow icon update if category is not being updated (to avoid conflicts)
-      const validIcons = ['milk', 'sweet', 'ghee', 'sweet_box', 'namkeen'];
+      const validIcons = ['milk', 'sweet', 'ghee', 'sweet_box', 'namkeen', 'bhaji'];
       if (!validIcons.includes(icon)) {
         return res.status(400).json({ 
-          error: 'Invalid icon. Must be one of: milk, sweet, ghee, sweet_box, namkeen' 
+          error: 'Invalid icon. Must be one of: milk, sweet, ghee, sweet_box, namkeen, bhaji' 
         });
       }
       updateData.icon = icon;
@@ -504,7 +509,8 @@ export const bulkCreateProducts = async (req, res) => {
       'Sweets/Desserts', 
       'Ghee Products',
       'Specialty Items',
-      'Savory Snacks'
+      'Savory Snacks',
+      'Bhaji Sweets'
     ];
 
     // Process each product
