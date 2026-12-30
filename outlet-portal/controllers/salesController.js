@@ -452,6 +452,7 @@ const serializeSale = (doc) => {
  *   saleId — explicit sale id partial match
  *   customerName — explicit customer name partial match
  *   customerPhone — explicit phone (exact last 10 digits when 10+ digits entered)
+ *   startDate, endDate — inclusive YYYY-MM-DD (IST)
  */
 export const listSales = async (req, res) => {
   try {
@@ -464,6 +465,34 @@ export const listSales = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: `paymentMode must be one of: ${ALL_SALE_PAYMENT_MODES.join(', ')}`
+      });
+    }
+
+    const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+    const startDateRaw =
+      req.query.startDate !== undefined && req.query.startDate !== null
+        ? String(req.query.startDate).trim()
+        : '';
+    const endDateRaw =
+      req.query.endDate !== undefined && req.query.endDate !== null
+        ? String(req.query.endDate).trim()
+        : '';
+    if (startDateRaw && !DATE_RE.test(startDateRaw)) {
+      return res.status(400).json({
+        success: false,
+        message: 'startDate must be in yyyy-mm-dd format'
+      });
+    }
+    if (endDateRaw && !DATE_RE.test(endDateRaw)) {
+      return res.status(400).json({
+        success: false,
+        message: 'endDate must be in yyyy-mm-dd format'
+      });
+    }
+    if (startDateRaw && endDateRaw && startDateRaw > endDateRaw) {
+      return res.status(400).json({
+        success: false,
+        message: 'startDate must be on or before endDate'
       });
     }
 
@@ -481,14 +510,21 @@ export const listSales = async (req, res) => {
       search: searchRaw,
       saleId: req.query.saleId,
       customerName: req.query.customerName,
-      customerPhone: req.query.customerPhone
+      customerPhone: req.query.customerPhone,
+      startDate: startDateRaw || undefined,
+      endDate: endDateRaw || undefined
     });
 
     const Sale = getSaleModel();
-    const [rows, total] = await Promise.all([
+    const [rows, total, sumRows] = await Promise.all([
       Sale.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
-      Sale.countDocuments(filter)
+      Sale.countDocuments(filter),
+      Sale.aggregate([
+        { $match: filter },
+        { $group: { _id: null, totalAmount: { $sum: '$total' } } }
+      ])
     ]);
+    const totalAmount = roundMoney(sumRows[0]?.totalAmount ?? 0);
 
     res.status(200).json({
       success: true,
@@ -496,7 +532,13 @@ export const listSales = async (req, res) => {
         const { _id, __v, ...rest } = row;
         return withResolvedPaymentFields({ id: _id, ...rest });
       }),
-      pagination: { total, limit, skip, hasMore: skip + rows.length < total }
+      pagination: {
+        total,
+        limit,
+        skip,
+        hasMore: skip + rows.length < total,
+        totalAmount
+      }
     });
   } catch (err) {
     console.error('List sales error:', err);
