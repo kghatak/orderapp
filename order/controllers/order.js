@@ -159,6 +159,7 @@ const HSN_CODE_BY_ICON = {
   ghee: '04059020',
   sweet_box: '21069099',
   namkeen: '19041090',
+  bhaji: '17049090',
 };
 
 const getHsnCodeFromIcon = (icon) => {

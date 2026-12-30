@@ -3,5 +3,6 @@ export const categoryIconMap = {
   "Sweets/Desserts": "sweet",
   "Ghee Products": "ghee",
   "Specialty Items": "sweet_box",
-  "Savory Snacks": "namkeen"
+  "Savory Snacks": "namkeen",
+  "Bhaji Sweets": "bhaji"
 };

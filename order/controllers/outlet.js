@@ -59,6 +59,7 @@ export const createOutlet = async (req, res) => {
         sweet: 0,
         namkeen: 0,
         sweet_box: 0,
+        bhaji: 0,
       },
       isInternal = false,
       openingBalance = 0
