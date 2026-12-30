@@ -80,3 +80,23 @@ test('dsf name search does not match dffhdh', () => {
   const or = buildSalesSearchOr('dsf');
   assert.ok(or?.$or?.some((c) => c['customer.name']));
 });
+
+test('startDate and endDate add IST createdAt bounds', () => {
+  const filter = buildSalesListFilter({
+    tenantId: 'T1',
+    outletId: 'O1',
+    startDate: '2026-12-01',
+    endDate: '2026-12-02'
+  });
+  const clauses = filter.$and ?? [filter];
+  const dateClause = clauses.find((c) => c.createdAt);
+  assert.ok(dateClause);
+  assert.equal(
+    dateClause.createdAt.$gte.toISOString(),
+    new Date('2026-12-01T00:00:00+05:30').toISOString()
+  );
+  assert.equal(
+    dateClause.createdAt.$lte.toISOString(),
+    new Date('2026-12-02T23:59:59.999+05:30').toISOString()
+  );
+});

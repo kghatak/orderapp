@@ -64,15 +64,39 @@ export const listWastages = async (req, res) => {
     }
 
     const Wastage = getWastageModel();
-    const [rows, total] = await Promise.all([
+    const [rows, total, sumRows] = await Promise.all([
       Wastage.find(filter).sort({ date: -1, createdAt: -1 }).skip(skip).limit(limit).lean(),
-      Wastage.countDocuments(filter)
+      Wastage.countDocuments(filter),
+      Wastage.aggregate([
+        { $match: filter },
+        {
+          $group: {
+            _id: null,
+            totalAmount: {
+              $sum: {
+                $multiply: [
+                  { $ifNull: ['$price', 0] },
+                  { $ifNull: ['$quantity', 0] }
+                ]
+              }
+            }
+          }
+        }
+      ])
     ]);
+    const totalAmount =
+      Math.round((Number(sumRows[0]?.totalAmount ?? 0) + Number.EPSILON) * 100) / 100;
 
     res.status(200).json({
       success: true,
       data: rows.map(serialize),
-      pagination: { total, limit, skip, hasMore: skip + rows.length < total }
+      pagination: {
+        total,
+        limit,
+        skip,
+        hasMore: skip + rows.length < total,
+        totalAmount
+      }
     });
   } catch (err) {
     console.error('listWastages error:', err);

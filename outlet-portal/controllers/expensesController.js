@@ -83,6 +83,7 @@ const findExpenseDoc = async (Expense, rawId, scope) => {
  *   outletId (required for groupBy=date and date filter)
  *   groupBy=date — paginated date summaries (skip, limit default 10)
  *   date=yyyy-mm-dd — all expenses for one day
+ *   startDate, endDate — inclusive YYYY-MM-DD range for groupBy=date
  *   skip, limit — flat list or date summaries (default limit 50 flat, 10 grouped)
  */
 export const listExpenses = async (req, res) => {
@@ -95,9 +96,29 @@ export const listExpenses = async (req, res) => {
       const scope = assertOutletScope(req, res);
       if (!scope) return;
 
+      const startDate = parseYmd(req.query.startDate, 'startDate');
+      if (startDate?.error) {
+        return res.status(400).json({ success: false, message: startDate.error });
+      }
+      const endDate = parseYmd(req.query.endDate, 'endDate');
+      if (endDate?.error) {
+        return res.status(400).json({ success: false, message: endDate.error });
+      }
+      if (startDate && endDate && startDate > endDate) {
+        return res.status(400).json({
+          success: false,
+          message: 'startDate must be on or before endDate'
+        });
+      }
+
       const limit = Math.min(Math.max(parseInt(String(req.query.limit ?? '10'), 10) || 10, 1), 100);
       const skip = Math.max(parseInt(String(req.query.skip ?? '0'), 10) || 0, 0);
       const match = withMongoTenant({ outletId: scope.outletId }, scope.auth.tenantId);
+      if (startDate || endDate) {
+        match.date = {};
+        if (startDate) match.date.$gte = new Date(`${startDate}T00:00:00.000Z`);
+        if (endDate) match.date.$lte = new Date(`${endDate}T23:59:59.999Z`);
+      }
 
       const [result] = await Expense.aggregate([
         { $match: match },
@@ -123,13 +144,17 @@ export const listExpenses = async (req, res) => {
                 }
               }
             ],
-            meta: [{ $count: 'total' }]
+            meta: [{ $count: 'total' }],
+            rangeTotal: [
+              { $group: { _id: null, totalAmount: { $sum: '$totalAmount' } } }
+            ]
           }
         }
       ]);
 
       const rows = result?.data || [];
       const total = result?.meta?.[0]?.total ?? 0;
+      const totalAmount = roundMoney(result?.rangeTotal?.[0]?.totalAmount ?? 0);
 
       return res.status(200).json({
         success: true,
@@ -138,7 +163,7 @@ export const listExpenses = async (req, res) => {
           totalAmount: roundMoney(row.totalAmount),
           recordCount: row.recordCount
         })),
-        pagination: { total, skip, limit }
+        pagination: { total, skip, limit, totalAmount }
       });
     }
 

@@ -65,6 +65,23 @@ export const buildSalesSearchOr = (searchRaw) => {
   return or.length > 0 ? { $or: or } : null;
 };
 
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const isYmd = (value) =>
+  value !== undefined && value !== null && DATE_RE.test(String(value).trim());
+
+/** Inclusive IST calendar-day bounds for YYYY-MM-DD. */
+export const buildCreatedAtRangeFilter = (startDate, endDate) => {
+  const createdAt = {};
+  if (isYmd(startDate)) {
+    createdAt.$gte = new Date(`${String(startDate).trim()}T00:00:00+05:30`);
+  }
+  if (isYmd(endDate)) {
+    createdAt.$lte = new Date(`${String(endDate).trim()}T23:59:59.999+05:30`);
+  }
+  return Object.keys(createdAt).length > 0 ? { createdAt } : null;
+};
+
 /**
  * Build MongoDB filter for GET /sales list.
  *
@@ -74,6 +91,8 @@ export const buildSalesSearchOr = (searchRaw) => {
  *   customerName   — explicit customer name partial match
  *   customerPhone  — explicit phone (exact last 10 digits when 10+ digits entered)
  *   paymentMode    — Cash | Card | UPI | Due | Split
+ *   startDate      — inclusive YYYY-MM-DD (IST)
+ *   endDate        — inclusive YYYY-MM-DD (IST)
  */
 export const buildSalesListFilter = ({
   tenantId,
@@ -82,7 +101,9 @@ export const buildSalesListFilter = ({
   search,
   saleId,
   customerName,
-  customerPhone
+  customerPhone,
+  startDate,
+  endDate
 }) => {
   const extra = { outletId };
   const pm = paymentMode !== undefined && paymentMode !== null ? String(paymentMode).trim() : '';
@@ -92,6 +113,9 @@ export const buildSalesListFilter = ({
 
   const unified = buildSalesSearchOr(search);
   if (unified) and.push(unified);
+
+  const dateClause = buildCreatedAtRangeFilter(startDate, endDate);
+  if (dateClause) and.push(dateClause);
 
   const saleIdTrim = saleId !== undefined && saleId !== null ? String(saleId).replace(/^#/, '').trim() : '';
   if (saleIdTrim) {
