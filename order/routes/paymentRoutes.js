@@ -17,6 +17,7 @@ import {
   getOutletsWithPendingPayments,
   cleanupOpeningBalancePayments,
   getPaymentsReport,
+  getPaymentTypeSummary,
   recordCashPayment,
   updatePaymentRecord,
   deletePaymentRecord,
@@ -54,6 +55,7 @@ const upload = multer({
 // Payment records
 router.get('/', getAllPayments); // GET /payments
 router.get('/report', getPaymentsReport); // GET /payments/report
+router.get('/type-summary', getPaymentTypeSummary); // GET /payments/type-summary
 router.get('/tally/xlsx', getPaymentsTallyXLSX); // GET /payments/tally/xlsx
 router.post('/', createPayment); // POST /payments
 router.post('/cash', recordCashPayment); // POST /payments/cash (supports paymentMode: 'cash', 'Transfer by Bank', 'Cheque')
