@@ -4,7 +4,15 @@ import { Order } from '../models/order.js';
 import { getFirestoreDB } from '../../util/firebase.js';
 import { getIstReportRangeTimestamps } from '../../util/istDateBoundaries.js';
 import {getQueueProcessor} from '../../pushnotifications/notificationqueueprovider.js';
-import { addDeliveredOrderItemsToOutletProducts } from '../../util/outletProductsStock.js';
+import {
+  addDeliveredOrderItemsToOutletProducts,
+  applyDeliveredOrderQuantityCorrection,
+} from '../../util/outletProductsStock.js';
+import {
+  recastOutletClosingBalancesNow,
+  toIstDateKeyFromValue,
+  getTodayIstDateStr,
+} from '../services/closingBalanceRecalc.js';
 import { getOrderLedgerAmount } from '../../util/orderLedgerAmount.js';
 import { resolveOrderLineDiscount } from '../../util/orderLineDiscount.js';
 import { belongsToTenant, validateTenantId, denyUnlessTenant, canonicalizeTenantId } from '../../util/tenantMiddleware.js';
@@ -620,6 +628,12 @@ export const patchOrder = async (req, res) => {
           mongoSyncError
         );
       }
+
+      await recastOutletClosingBalancesNow(
+        db,
+        orderDataBefore.outletId,
+        getTodayIstDateStr(),
+      );
     }
 
     if (mirrorData) {
@@ -1078,6 +1092,25 @@ export const getAllOrders = async (req, res) => {
   }
 };
 
+const DELIVERED_ORDER_EDIT_DAYS = 30;
+
+const daysBetweenYmd = (fromYmd, toYmd) => {
+  const from = new Date(`${fromYmd}T12:00:00Z`);
+  const to = new Date(`${toYmd}T12:00:00Z`);
+  return Math.round((to.getTime() - from.getTime()) / (24 * 60 * 60 * 1000));
+};
+
+const canCorrectDeliveredOrder = (orderData) => {
+  if (String(orderData?.status || '').toLowerCase() !== 'delivered') return false;
+  const deliveredDateKey =
+    toIstDateKeyFromValue(orderData.deliveredDate) ||
+    toIstDateKeyFromValue(orderData.updatedAt) ||
+    toIstDateKeyFromValue(orderData['Created at'] || orderData.createdAt);
+  if (!deliveredDateKey) return false;
+  const ageDays = daysBetweenYmd(deliveredDateKey, getTodayIstDateStr());
+  return ageDays >= 0 && ageDays <= DELIVERED_ORDER_EDIT_DAYS;
+};
+
 // Update order quantities
 export const updateOrderQuantities = async (req, res) => {
   try {
@@ -1093,6 +1126,24 @@ export const updateOrderQuantities = async (req, res) => {
 
     const orderRef = db.collection('orders').doc(orderId);
     const actor = await orderActor(db, req);
+    const orderDocBefore = await orderRef.get();
+    if (!orderDocBefore.exists) {
+      return res.status(404).json({ error: `Order ${orderId} not found.` });
+    }
+    const orderDataBefore = orderDocBefore.data();
+    const orderStatus = String(orderDataBefore.status || '').toLowerCase();
+    const isDeliveredCorrection = orderStatus === 'delivered';
+
+    if (orderStatus === 'cancelled' || orderStatus === 'dispatched') {
+      return res.status(400).json({
+        error: `Cannot edit items for order with status: ${orderDataBefore.status}`,
+      });
+    }
+    if (isDeliveredCorrection && !canCorrectDeliveredOrder(orderDataBefore)) {
+      return res.status(400).json({
+        error: `Delivered orders can be corrected only within ${DELIVERED_ORDER_EDIT_DAYS} days of delivery.`,
+      });
+    }
     
     await db.runTransaction(async (transaction) => {
       const orderDoc = await transaction.get(orderRef);
@@ -1183,18 +1234,89 @@ export const updateOrderQuantities = async (req, res) => {
       });
     });
 
-    // Fetch and return the updated order
     const updatedOrderDoc = await orderRef.get();
-    await mirrorFirestoreOrder(updatedOrderDoc.id, updatedOrderDoc.data());
+    const updatedOrderData = updatedOrderDoc.data() || {};
+
+    if (isDeliveredCorrection) {
+      try {
+        if (orderDataBefore.mongoDeliverySyncStatus === 'synced') {
+          await applyDeliveredOrderQuantityCorrection(
+            orderDataBefore.outletId,
+            orderDataBefore.items || [],
+            updatedOrderData.items || [],
+            orderDataBefore.tenantId,
+          );
+        } else {
+          await addDeliveredOrderItemsToOutletProducts(
+            orderDataBefore.outletId,
+            updatedOrderData.items || [],
+            orderDataBefore.tenantId,
+          );
+          await orderRef.update({
+            mongoDeliverySyncAt: admin.firestore.FieldValue.serverTimestamp(),
+            mongoDeliverySyncStatus: 'synced',
+          });
+        }
+      } catch (stockError) {
+        console.error(
+          `Order ${orderId} quantity corrected but stock sync failed:`,
+          stockError,
+        );
+      }
+
+      const previousTotal = parseFloat(orderDataBefore['total amount'] || 0);
+      const nextTotal = parseFloat(updatedOrderData['total amount'] || 0);
+      const totalDelta = nextTotal - previousTotal;
+      if (totalDelta !== 0 && orderDataBefore.outletId) {
+        try {
+          const outletPaymentRef = db.collection('outlet_payments').doc(orderDataBefore.outletId);
+          const outletPaymentDoc = await outletPaymentRef.get();
+          if (outletPaymentDoc.exists) {
+            const outletPaymentData = outletPaymentDoc.data() || {};
+            const currentTotalAmount = outletPaymentData.totalAmount || 0;
+            const currentPaidAmount = outletPaymentData.paidAmount || 0;
+            const currentOrderTotalAmount = outletPaymentData.orderTotalAmount || 0;
+            const newTotalAmount = Math.max(0, currentTotalAmount + totalDelta);
+            const newOrderTotalAmount = Math.max(0, currentOrderTotalAmount + totalDelta);
+            await outletPaymentRef.update({
+              totalAmount: newTotalAmount,
+              orderTotalAmount: newOrderTotalAmount,
+              pendingAmount: Math.max(0, newTotalAmount - currentPaidAmount),
+              lastUpdated: admin.firestore.FieldValue.serverTimestamp(),
+            });
+          }
+        } catch (paymentError) {
+          console.error(
+            `Order ${orderId} quantity corrected but outlet_payments update failed:`,
+            paymentError,
+          );
+        }
+      }
+
+      const deliveredDateKey =
+        toIstDateKeyFromValue(orderDataBefore.deliveredDate) ||
+        toIstDateKeyFromValue(orderDataBefore.updatedAt) ||
+        toIstDateKeyFromValue(orderDataBefore['Created at'] || orderDataBefore.createdAt) ||
+        getTodayIstDateStr();
+      await recastOutletClosingBalancesNow(db, orderDataBefore.outletId, deliveredDateKey);
+    }
+
+    await mirrorFirestoreOrder(updatedOrderDoc.id, updatedOrderData);
     res.status(200).json({ 
-      message: 'Order quantities updated successfully',
+      message: isDeliveredCorrection
+        ? 'Delivered order corrected and balances recalculated'
+        : 'Order quantities updated successfully',
       id: updatedOrderDoc.id, 
-      ...updatedOrderDoc.data() 
+      ...updatedOrderData 
     });
 
   } catch (error) {
     console.error('Error updating order quantities:', error);
-    if (error.message.includes('not found') || error.message.includes('Invalid')) {
+    if (
+      error.message.includes('not found') ||
+      error.message.includes('Invalid') ||
+      error.message.includes('Cannot')
+    ) {
       return res.status(400).json({ error: error.message });
     }
     res.status(500).json({ error: 'Failed to update order quantities' });
@@ -1526,6 +1648,12 @@ export const deliverOrder = async (req, res) => {
       );
     }
 
+    await recastOutletClosingBalancesNow(
+      db,
+      deliveredOrderData?.outletId,
+      getTodayIstDateStr(),
+    );
+
     // Fetch and return the updated order
     const updatedOrderDoc = await orderRef.get();
     await mirrorFirestoreOrder(updatedOrderDoc.id, updatedOrderDoc.data());
@@ -1628,6 +1756,15 @@ export const autoDeliverOpenOrders = async (req, res) => {
 
       await batch.commit();
       summary.delivered += chunk.length;
+
+      const recastOutletIds = new Set(
+        chunk.map((doc) => doc.data()?.outletId).filter(Boolean),
+      );
+      await Promise.all(
+        [...recastOutletIds].map((outletId) =>
+          recastOutletClosingBalancesNow(db, outletId, getTodayIstDateStr()),
+        ),
+      );
 
       await Promise.all(
         chunk.map(async (doc) => {
@@ -2154,10 +2291,107 @@ const escapeCSV = (value) => {
   return stringValue;
 };
 
-// Helper function to generate CSV from deleted orders data
-const generateOrdersCSV = (ordersData, selectedDate) => {
-  // CSV Headers
-  const headers = [
+const toJsDate = (value) => {
+  if (!value) return null;
+  if (typeof value.toDate === 'function') return value.toDate();
+  if (typeof value === 'object' && value._seconds != null) {
+    return new Date(value._seconds * 1000);
+  }
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+
+const toIsoDate = (value) => {
+  const date = toJsDate(value);
+  return date ? date.toISOString() : '';
+};
+
+const isBeforeCutoff = (value, selectedDate) => {
+  const date = toJsDate(value);
+  return date != null && date < selectedDate;
+};
+
+const formatItemsForCSV = (items = []) =>
+  (items || [])
+    .map((item) => `${item.name || ''} (Qty: ${item.quantity || 0}, Price: ${item.price || 0})`)
+    .join('; ');
+
+const loadTenantDocsBeforeDate = async (db, collectionName, dateField, selectedTimestamp, tenantId) => {
+  try {
+    const snapshot = await db.collection(collectionName).where(dateField, '<', selectedTimestamp).get();
+    return snapshot.docs.filter((doc) => belongsToTenant(doc.data().tenantId, tenantId));
+  } catch (error) {
+    console.warn(`Falling back to full scan for ${collectionName}:`, error.message);
+    const snapshot = await db.collection(collectionName).get();
+    const selectedDate = selectedTimestamp.toDate();
+    return snapshot.docs.filter((doc) => {
+      const data = doc.data();
+      return belongsToTenant(data.tenantId, tenantId) && isBeforeCutoff(data[dateField], selectedDate);
+    });
+  }
+};
+
+const loadPaymentsBeforeDate = async (db, selectedTimestamp, tenantId) => {
+  const selectedDate = selectedTimestamp.toDate();
+  try {
+    const [byPaymentDate, byCreatedAt] = await Promise.all([
+      db.collection('payments').where('paymentDate', '<', selectedTimestamp).get(),
+      db.collection('payments').where('createdAt', '<', selectedTimestamp).get(),
+    ]);
+    const docsById = new Map();
+    byPaymentDate.docs.forEach((doc) => docsById.set(doc.id, doc));
+    byCreatedAt.docs.forEach((doc) => {
+      if (doc.data().paymentDate != null) return;
+      docsById.set(doc.id, doc);
+    });
+    return [...docsById.values()].filter((doc) => belongsToTenant(doc.data().tenantId, tenantId));
+  } catch (error) {
+    console.warn('Falling back to full scan for payments:', error.message);
+    const snapshot = await db.collection('payments').get();
+    return snapshot.docs.filter((doc) => {
+      const data = doc.data();
+      if (!belongsToTenant(data.tenantId, tenantId)) return false;
+      const recordDate = data.paymentDate != null ? data.paymentDate : data.createdAt;
+      return isBeforeCutoff(recordDate, selectedDate);
+    });
+  }
+};
+
+const archiveAndDeleteDocs = async (db, docs, archiveCollection, selectedDate, reason) => {
+  const batchSize = 250;
+  let deletedCount = 0;
+
+  for (let i = 0; i < docs.length; i += batchSize) {
+    const batch = db.batch();
+    const currentBatch = docs.slice(i, i + batchSize);
+
+    for (const doc of currentBatch) {
+      batch.set(db.collection(archiveCollection).doc(doc.id), {
+        ...doc.data(),
+        originalId: doc.id,
+        deletedAt: admin.firestore.FieldValue.serverTimestamp(),
+        deletedDate: selectedDate.toISOString(),
+        archivedReason: reason,
+      });
+      batch.delete(doc.ref);
+    }
+
+    await batch.commit();
+    deletedCount += currentBatch.length;
+  }
+
+  return deletedCount;
+};
+
+// Helper function to generate CSV from deleted records
+const generateDeletedRecordsCSV = ({
+  ordersData,
+  returnsData,
+  paymentsData,
+  paymentRequestsData,
+  selectedDate,
+}) => {
+  const orderHeaders = [
     'Order ID',
     'Parent Order ID',
     'Outlet ID',
@@ -2176,53 +2410,126 @@ const generateOrdersCSV = (ordersData, selectedDate) => {
     'Items (Product Name, Quantity, Price)'
   ];
 
-  // Create CSV rows
-  const rows = ordersData.map(order => {
-    // Format items as a readable string
-    const itemsString = order.items.map(item => 
-      `${item.name || ''} (Qty: ${item.quantity || 0}, Price: ${item.price || 0})`
-    ).join('; ');
+  const orderRows = ordersData.map(order => [
+    escapeCSV(order.orderId),
+    escapeCSV(order.parentOrderId),
+    escapeCSV(order.outletId),
+    escapeCSV(order.outletName),
+    escapeCSV(order.deliveryAddress),
+    escapeCSV(order.totalAmount),
+    escapeCSV(order.paidAmount),
+    escapeCSV(order.pendingAmount),
+    escapeCSV(order.status),
+    escapeCSV(order.paymentStatus),
+    escapeCSV(order.itemCount),
+    escapeCSV(order.createdAt),
+    escapeCSV(order.vehicleNumber),
+    escapeCSV(order.invoiceDate),
+    escapeCSV(order.paymentId),
+    escapeCSV(formatItemsForCSV(order.items))
+  ]);
 
-    return [
-      escapeCSV(order.orderId),
-      escapeCSV(order.parentOrderId),
-      escapeCSV(order.outletId),
-      escapeCSV(order.outletName),
-      escapeCSV(order.deliveryAddress),
-      escapeCSV(order.totalAmount),
-      escapeCSV(order.paidAmount),
-      escapeCSV(order.pendingAmount),
-      escapeCSV(order.status),
-      escapeCSV(order.paymentStatus),
-      escapeCSV(order.itemCount),
-      escapeCSV(order.createdAt),
-      escapeCSV(order.vehicleNumber),
-      escapeCSV(order.invoiceDate),
-      escapeCSV(order.paymentId),
-      escapeCSV(itemsString)
-    ];
-  });
-
-  // Combine headers and rows
-  const csvRows = [
-    headers.join(','),
-    ...rows.map(row => row.join(','))
+  const returnHeaders = [
+    'Return ID',
+    'Outlet ID',
+    'Outlet Name',
+    'Status',
+    'Total Amount',
+    'Created At',
+    'Collected Date',
+    'Items (Product Name, Quantity, Price)'
   ];
 
-  // Add metadata as comments at the top (some CSV readers support this)
+  const returnRows = returnsData.map((returnOrder) => [
+    escapeCSV(returnOrder.returnId),
+    escapeCSV(returnOrder.outletId),
+    escapeCSV(returnOrder.outletName),
+    escapeCSV(returnOrder.status),
+    escapeCSV(returnOrder.totalAmount),
+    escapeCSV(returnOrder.createdAt),
+    escapeCSV(returnOrder.collectedDate),
+    escapeCSV(formatItemsForCSV(returnOrder.items))
+  ]);
+
+  const paymentHeaders = [
+    'Payment ID',
+    'Outlet ID',
+    'Outlet Name',
+    'Amount',
+    'Payment Mode',
+    'Status',
+    'Payment Date',
+    'Created At',
+    'Remarks'
+  ];
+
+  const paymentRows = paymentsData.map((payment) => [
+    escapeCSV(payment.paymentId),
+    escapeCSV(payment.outletId),
+    escapeCSV(payment.outletName),
+    escapeCSV(payment.amount),
+    escapeCSV(payment.paymentMode),
+    escapeCSV(payment.status),
+    escapeCSV(payment.paymentDate),
+    escapeCSV(payment.createdAt),
+    escapeCSV(payment.remarks)
+  ]);
+
+  const paymentRequestHeaders = [
+    'Request ID',
+    'Outlet ID',
+    'Outlet Name',
+    'Amount',
+    'Payment Mode',
+    'Status',
+    'Created At',
+    'Remarks'
+  ];
+
+  const paymentRequestRows = paymentRequestsData.map((request) => [
+    escapeCSV(request.requestId),
+    escapeCSV(request.outletId),
+    escapeCSV(request.outletName),
+    escapeCSV(request.amount),
+    escapeCSV(request.paymentMode),
+    escapeCSV(request.status),
+    escapeCSV(request.createdAt),
+    escapeCSV(request.remarks)
+  ]);
+
   const metadata = [
-    `# Deleted Orders Report`,
+    `# Deleted Records Report`,
     `# Selected Date: ${selectedDate.toISOString()}`,
     `# Total Orders Deleted: ${ordersData.length}`,
+    `# Total Return Orders Deleted: ${returnsData.length}`,
+    `# Total Payments Deleted: ${paymentsData.length}`,
+    `# Total Payment Requests Deleted: ${paymentRequestsData.length}`,
     `# Generated At: ${new Date().toISOString()}`,
     `#`,
     ''
   ];
 
-  return metadata.join('\n') + csvRows.join('\n');
+  return [
+    metadata.join('\n'),
+    '# Orders',
+    orderHeaders.join(','),
+    ...orderRows.map((row) => row.join(',')),
+    '',
+    '# Return Orders',
+    returnHeaders.join(','),
+    ...returnRows.map((row) => row.join(',')),
+    '',
+    '# Payments',
+    paymentHeaders.join(','),
+    ...paymentRows.map((row) => row.join(',')),
+    '',
+    '# Payment Requests',
+    paymentRequestHeaders.join(','),
+    ...paymentRequestRows.map((row) => row.join(',')),
+  ].join('\n');
 };
 
-// Delete orders created before a selected date and archive them
+// Delete orders, return orders, and payments created before a selected date and archive them
 export const deleteOrdersByDate = async (req, res) => {
   try {
     const db = getFirestoreDB();
@@ -2251,10 +2558,25 @@ export const deleteOrdersByDate = async (req, res) => {
       });
     }
 
+    const selectedDateKey = String(date).slice(0, 10);
+    const todayIst = getTodayIstDateStr();
+    const [todayYear, todayMonth, todayDay] = todayIst.split('-').map(Number);
+    const cutoffMonthStart = new Date(Date.UTC(todayYear, todayMonth - 1 - 2, 1));
+    const cutoffLastDay = new Date(Date.UTC(cutoffMonthStart.getUTCFullYear(), cutoffMonthStart.getUTCMonth() + 1, 0)).getUTCDate();
+    const cutoffDay = Math.min(todayDay, cutoffLastDay);
+    const latestAllowedDateKey = `${cutoffMonthStart.getUTCFullYear()}-${String(cutoffMonthStart.getUTCMonth() + 1).padStart(2, '0')}-${String(cutoffDay).padStart(2, '0')}`;
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(selectedDateKey) || selectedDateKey > latestAllowedDateKey) {
+      return res.status(400).json({
+        success: false,
+        message: 'Dates from the last 2 months cannot be selected',
+      });
+    }
+
     // Convert to Firestore Timestamp (start of the selected date)
     const selectedTimestamp = admin.firestore.Timestamp.fromDate(selectedDate);
     
-    console.log(`Deleting orders created before: ${selectedDate.toISOString()}`);
+    console.log(`Deleting orders, returns, and payments created before: ${selectedDate.toISOString()}`);
 
     // Query orders created before the selected date
     const ordersQuery = db.collection('orders')
@@ -2262,23 +2584,11 @@ export const deleteOrdersByDate = async (req, res) => {
       .orderBy('Created at', 'desc');
 
     const ordersSnapshot = await ordersQuery.get();
-
-    if (ordersSnapshot.empty) {
-      // Return empty CSV file
-      const csvContent = generateOrdersCSV([], selectedDate);
-      const fileName = `deleted_orders_${selectedDate.toISOString().split('T')[0]}.csv`;
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-      return res.status(200).send(csvContent);
-    }
-
     const ordersToDelete = ordersSnapshot.docs.filter((doc) =>
       belongsToTenant(doc.data().tenantId, req.tenantId)
     );
-    const archivedOrders = [];
     const deletedOrdersData = []; // Store full order data for CSV
     let deletedCount = 0;
-    let archivedCount = 0;
 
     // Process orders in batches (Firestore batch limit is 500 operations)
     // Each order requires 2 operations: 1 set (archive) + 1 delete
@@ -2330,14 +2640,6 @@ export const deleteOrdersByDate = async (req, res) => {
         // Delete from orders collection
         const orderRef = db.collection('orders').doc(orderId);
         batch.delete(orderRef);
-
-        archivedOrders.push({
-          id: orderId,
-          parentOrderId: orderData['parent orderId'] || orderId,
-          createdAt: createdAt
-        });
-
-        archivedCount++;
       }
 
       // Commit the batch
@@ -2347,17 +2649,100 @@ export const deleteOrdersByDate = async (req, res) => {
       console.log(`Processed batch: ${currentBatch.length} orders archived and deleted`);
     }
 
-    console.log(`Successfully deleted ${deletedCount} orders created before ${selectedDate.toISOString()}`);
+    const returnsToDelete = await loadTenantDocsBeforeDate(
+      db,
+      'returns',
+      'createdAt',
+      selectedTimestamp,
+      req.tenantId,
+    );
+    const deletedReturnsData = returnsToDelete.map((returnDoc) => {
+      const returnData = returnDoc.data();
+      return {
+        returnId: returnData.returnId || returnDoc.id,
+        outletId: returnData.outletId || '',
+        outletName: returnData.outlet || returnData.outletName || '',
+        status: returnData.status || '',
+        totalAmount: returnData.totalAmount || 0,
+        createdAt: toIsoDate(returnData.createdAt),
+        collectedDate: toIsoDate(returnData.collectedDate),
+        items: returnData.items || [],
+      };
+    });
+    const deletedReturnsCount = await archiveAndDeleteDocs(
+      db,
+      returnsToDelete,
+      'deleted_returns',
+      selectedDate,
+      'Deleted before selected date',
+    );
 
-    // Generate CSV content
-    const csvContent = generateOrdersCSV(deletedOrdersData, selectedDate);
+    const paymentsToDelete = await loadPaymentsBeforeDate(db, selectedTimestamp, req.tenantId);
+    const deletedPaymentsData = paymentsToDelete.map((paymentDoc) => {
+      const paymentData = paymentDoc.data();
+      return {
+        paymentId: paymentData.paymentId || paymentDoc.id,
+        outletId: paymentData.outletId || '',
+        outletName: paymentData.outletName || paymentData.outlet || '',
+        amount: paymentData.amount || 0,
+        paymentMode: paymentData.paymentMode || '',
+        status: paymentData.status || '',
+        paymentDate: toIsoDate(paymentData.paymentDate),
+        createdAt: toIsoDate(paymentData.createdAt),
+        remarks: paymentData.remarks || '',
+      };
+    });
+    const deletedPaymentsCount = await archiveAndDeleteDocs(
+      db,
+      paymentsToDelete,
+      'deleted_payments',
+      selectedDate,
+      'Deleted before selected date',
+    );
 
-    // Set headers for CSV download
+    const paymentRequestsToDelete = await loadTenantDocsBeforeDate(
+      db,
+      'payment_requests',
+      'createdAt',
+      selectedTimestamp,
+      req.tenantId,
+    );
+    const deletedPaymentRequestsData = paymentRequestsToDelete.map((requestDoc) => {
+      const requestData = requestDoc.data();
+      return {
+        requestId: requestDoc.id,
+        outletId: requestData.outletId || '',
+        outletName: requestData.outletName || requestData.outlet || '',
+        amount: requestData.amount || 0,
+        paymentMode: requestData.paymentMode || '',
+        status: requestData.status || '',
+        createdAt: toIsoDate(requestData.createdAt),
+        remarks: requestData.remarks || '',
+      };
+    });
+    const deletedPaymentRequestsCount = await archiveAndDeleteDocs(
+      db,
+      paymentRequestsToDelete,
+      'deleted_payment_requests',
+      selectedDate,
+      'Deleted before selected date',
+    );
+
+    console.log(
+      `Successfully deleted ${deletedCount} orders, ${deletedReturnsCount} returns, ${deletedPaymentsCount} payments, and ${deletedPaymentRequestsCount} payment requests created before ${selectedDate.toISOString()}`,
+    );
+
+    const csvContent = generateDeletedRecordsCSV({
+      ordersData: deletedOrdersData,
+      returnsData: deletedReturnsData,
+      paymentsData: deletedPaymentsData,
+      paymentRequestsData: deletedPaymentRequestsData,
+      selectedDate,
+    });
+
     const fileName = `deleted_orders_${selectedDate.toISOString().split('T')[0]}.csv`;
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-
-    // Send CSV file
     res.status(200).send(csvContent);
 
   } catch (error) {

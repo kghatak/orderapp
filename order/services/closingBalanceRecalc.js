@@ -497,6 +497,45 @@ export const recalculateOutletClosingBalancesRange = async (
   };
 };
 
+/**
+ * Recast one outlet from fromDate through today immediately.
+ * Used after delivery, collection, or a collected-return correction.
+ * If the live recast fails, mark a backdated recast pending for the midnight job.
+ */
+export const recastOutletClosingBalancesNow = async (db, outletId, fromDateStr) => {
+  if (!outletId) return { skipped: true, reason: 'missing outletId' };
+
+  const todayStr = getTodayIstDateStr();
+  const fromDate =
+    fromDateStr && YMD_DATE_REGEX.test(fromDateStr) && fromDateStr < todayStr
+      ? fromDateStr
+      : todayStr;
+
+  try {
+    return await recalculateOutletClosingBalancesRange(db, {
+      outletId,
+      fromDate,
+      throughDate: todayStr,
+    });
+  } catch (error) {
+    console.error(
+      `[Closing balance recast] Live recast failed for ${outletId} from ${fromDate}:`,
+      error.message || error,
+    );
+    if (fromDate < todayStr) {
+      try {
+        await markOutletClosingBalanceRecalcPending(db, outletId, fromDate);
+      } catch (markError) {
+        console.error(
+          `[Closing balance recast] Failed to mark pending recast for ${outletId}:`,
+          markError.message || markError,
+        );
+      }
+    }
+    return { skipped: true, failed: true, error: error.message || String(error) };
+  }
+};
+
 export const processPendingClosingBalanceRecalcs = async (db, throughDate, allowedOutletIds = null) => {
   const pendingSnap = await db
     .collection('outlets')

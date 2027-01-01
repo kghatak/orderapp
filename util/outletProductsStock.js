@@ -156,3 +156,25 @@ export const addDeliveredOrderItemsToOutletProducts = async (outletId, items, te
 
 export const subtractCollectedReturnItemsFromOutletProducts = async (outletId, items, tenantId) =>
   applyOutletProductQuantityChange(outletId, items, -1, tenantId);
+
+/** Restore previously collected qty, then subtract the corrected collected qty. */
+export const applyCollectedReturnQuantityCorrection = async (
+  outletId,
+  previousItems,
+  nextItems,
+  tenantId,
+) => {
+  await addDeliveredOrderItemsToOutletProducts(outletId, previousItems || [], tenantId);
+  await subtractCollectedReturnItemsFromOutletProducts(outletId, nextItems || [], tenantId);
+};
+
+/** Reverse previously delivered qty, then add the corrected delivered qty. */
+export const applyDeliveredOrderQuantityCorrection = async (
+  outletId,
+  previousItems,
+  nextItems,
+  tenantId,
+) => {
+  await applyOutletProductQuantityChange(outletId, previousItems || [], -1, tenantId);
+  await addDeliveredOrderItemsToOutletProducts(outletId, nextItems || [], tenantId);
+};
