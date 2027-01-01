@@ -1784,6 +1784,158 @@ export const getPaymentsReport = async (req, res) => {
   }
 };
 
+const MAX_PAYMENT_TYPE_RANGE_DAYS = 31;
+
+const normalizePaymentTypeLabel = (mode) => {
+  const raw = String(mode || '').trim();
+  if (!raw) return 'Cash';
+  const lowerMode = raw.toLowerCase();
+  if (lowerMode === 'upi') return 'UPI';
+  if (lowerMode === 'cash') return 'Cash';
+  if (lowerMode === 'cheque' || lowerMode === 'check') return 'Cheque';
+  if (
+    lowerMode === 'transfer by bank' ||
+    lowerMode === 'bank transfer' ||
+    lowerMode === 'bank' ||
+    lowerMode === 'transfer'
+  ) {
+    return 'Transfer by Bank';
+  }
+  return raw
+    .split(' ')
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+    .join(' ');
+};
+
+const getPaymentTypeReportDate = (data) => {
+  return (
+    timestampToDate(data.paymentDate) ||
+    timestampToDate(data.PaymentDate) ||
+    timestampToDate(data.approvedAt) ||
+    timestampToDate(data.createdAt)
+  );
+};
+
+const getPaymentTypeReportAmount = (data) => {
+  const value = data.receivedAmount ?? data.amount ?? data.Amount;
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount : 0;
+};
+
+// GET /payments/type-summary — payment type totals for one outlet and payment-date range
+export const getPaymentTypeSummary = async (req, res) => {
+  try {
+    const { startDate, endDate, outletId } = req.query;
+    const fromStr = String(startDate || '').trim();
+    const toStr = String(endDate || '').trim();
+    const selectedOutletId = String(outletId || '').trim();
+
+    if (!fromStr || !toStr) {
+      return res.status(400).json({
+        success: false,
+        message: 'startDate and endDate are required parameters',
+      });
+    }
+    if (!selectedOutletId) {
+      return res.status(400).json({
+        success: false,
+        message: 'outletId is required',
+      });
+    }
+
+    const dateKeys = enumerateYmdRangeInclusive(fromStr, toStr);
+    if (!dateKeys.length) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid startDate or endDate',
+      });
+    }
+    if (dateKeys.length > MAX_PAYMENT_TYPE_RANGE_DAYS) {
+      return res.status(400).json({
+        success: false,
+        message: `Date range spans ${dateKeys.length} days; maximum is ${MAX_PAYMENT_TYPE_RANGE_DAYS}`,
+      });
+    }
+
+    const allowedDateKeys = new Set(dateKeys);
+    const db = getFirestoreDB();
+    const snapshot = await db
+      .collection('payments')
+      .where('status', '==', 'approved')
+      .where('outletId', '==', selectedOutletId)
+      .get();
+
+    const payments = snapshot.docs
+      .map((doc) => ({ id: doc.id, ...doc.data() }))
+      .filter((payment) => belongsToTenant(payment.tenantId, req.tenantId))
+      .filter((payment) => payment.paymentType !== 'opening_balance')
+      .map((payment) => {
+        const effectiveDate = getPaymentTypeReportDate(payment);
+        const dateKey = effectiveDate ? formatCalendarDateIST(effectiveDate) : '';
+        return {
+          id: payment.id,
+          paymentId: payment.paymentId || payment.id,
+          outletId: payment.outletId,
+          outletName: payment.outletName,
+          status: payment.status || 'approved',
+          paymentType: normalizePaymentTypeLabel(payment.paymentMode),
+          amount: getPaymentTypeReportAmount(payment),
+          paymentDate: dateKey,
+          remarks: payment.remarks || null,
+          effectiveDate,
+        };
+      })
+      .filter((payment) => payment.amount > 0)
+      .filter((payment) => payment.paymentDate && allowedDateKeys.has(payment.paymentDate))
+      .sort((a, b) => {
+        const timeDiff =
+          (b.effectiveDate?.getTime() || 0) - (a.effectiveDate?.getTime() || 0);
+        if (timeDiff !== 0) return timeDiff;
+        return String(a.paymentId).localeCompare(String(b.paymentId));
+      });
+
+    const outletNames = await resolveCurrentOutletNames(db, [selectedOutletId]);
+    const outletName =
+      outletNames[selectedOutletId] || payments[0]?.outletName || selectedOutletId;
+
+    const summaryMap = new Map();
+    payments.forEach((payment) => {
+      const existing = summaryMap.get(payment.paymentType) || {
+        paymentType: payment.paymentType,
+        count: 0,
+        amount: 0,
+      };
+      existing.count += 1;
+      existing.amount += payment.amount;
+      summaryMap.set(payment.paymentType, existing);
+    });
+
+    const summary = Array.from(summaryMap.values()).sort((a, b) => b.amount - a.amount);
+    const totalAmount = summary.reduce((sum, row) => sum + row.amount, 0);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        outletId: selectedOutletId,
+        outletName,
+        startDate: fromStr,
+        endDate: toStr,
+        totalCount: payments.length,
+        totalAmount,
+        summary,
+        payments: payments.map(({ effectiveDate, ...payment }) => payment),
+      },
+    });
+  } catch (error) {
+    console.error('Payment type summary error:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to generate payment type summary',
+      error: error.message,
+    });
+  }
+};
+
 // Preview bulk payments from Excel file
 export const previewBulkPayments = async (req, res) => {
   try {
