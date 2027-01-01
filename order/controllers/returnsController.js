@@ -1,6 +1,14 @@
 import { getFirestoreDB } from '../../util/firebase.js';
 import { getIstReportRangeTimestamps } from '../../util/istDateBoundaries.js';
-import { subtractCollectedReturnItemsFromOutletProducts } from '../../util/outletProductsStock.js';
+import {
+  subtractCollectedReturnItemsFromOutletProducts,
+  applyCollectedReturnQuantityCorrection,
+} from '../../util/outletProductsStock.js';
+import {
+  recastOutletClosingBalancesNow,
+  toIstDateKeyFromValue,
+  getTodayIstDateStr,
+} from '../services/closingBalanceRecalc.js';
 import { ReturnOrder, ReturnOrderStatus } from '../models/returnOrder.js';
 import { belongsToTenant, canonicalizeTenantId, denyUnlessTenant } from '../../util/tenantMiddleware.js';
 import { isMissingIndexError, readPage, warnMissingIndex } from '../../util/tenantPage.js';
@@ -249,6 +257,10 @@ export const updateReturn = async (req, res) => {
           mongoSyncError
         );
       }
+
+      const collectedDateKey =
+        toIstDateKeyFromValue(updatePayload.collectedDate) || getTodayIstDateStr();
+      await recastOutletClosingBalancesNow(db, prevData.outletId, collectedDateKey);
     }
 
     // Get updated document
@@ -309,6 +321,25 @@ export const getReturnsByStatus = async (req, res) => {
   }
 };
 
+const COLLECTED_RETURN_EDIT_DAYS = 30;
+
+const daysBetweenYmd = (fromYmd, toYmd) => {
+  const from = new Date(`${fromYmd}T12:00:00Z`);
+  const to = new Date(`${toYmd}T12:00:00Z`);
+  return Math.round((to.getTime() - from.getTime()) / (24 * 60 * 60 * 1000));
+};
+
+const canEditCollectedReturn = (returnData) => {
+  if (returnData.status !== 'collected') return false;
+  const collectedDateKey =
+    toIstDateKeyFromValue(returnData.collectedDate) ||
+    toIstDateKeyFromValue(returnData.updatedAt) ||
+    toIstDateKeyFromValue(returnData.createdAt);
+  if (!collectedDateKey) return false;
+  const ageDays = daysBetweenYmd(collectedDateKey, getTodayIstDateStr());
+  return ageDays >= 0 && ageDays <= COLLECTED_RETURN_EDIT_DAYS;
+};
+
 // Update Return Order Items (Edit Quantities)
 export const updateReturnItems = async (req, res) => {
   try {
@@ -333,11 +364,17 @@ export const updateReturnItems = async (req, res) => {
 
     const returnData = returnDoc.data();
     const currentItems = returnData.items || [];
-    
-    // Check if return is already processed/collected (should not allow editing)
-    if (returnData.status === 'processed' || returnData.status === 'collected' || returnData.status === 'cancelled') {
+    const isCollectedCorrection = returnData.status === 'collected';
+
+    if (returnData.status === 'processed' || returnData.status === 'cancelled') {
       return res.status(400).json({ 
         error: `Cannot edit items for return order with status: ${returnData.status}` 
+      });
+    }
+
+    if (isCollectedCorrection && !canEditCollectedReturn(returnData)) {
+      return res.status(400).json({
+        error: `Collected returns can be corrected only within ${COLLECTED_RETURN_EDIT_DAYS} days of collection.`,
       });
     }
 
@@ -419,19 +456,75 @@ export const updateReturnItems = async (req, res) => {
       });
     }
 
-    // Update the return order
-    await db.collection('returns').doc(returnId).update({
+    const updatePayload = {
       items: updatedItems,
       totalAmount: newTotalAmount,
       updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
+    };
+
+    if (isCollectedCorrection) {
+      const previousTotalAmount = parseFloat(returnData.totalAmount || 0);
+      updatePayload.corrections = admin.firestore.FieldValue.arrayUnion({
+        correctedAt: admin.firestore.Timestamp.now(),
+        previousTotalAmount,
+        totalAmount: newTotalAmount,
+        previousItems: currentItems.map((item) => ({
+          productId: item.productId,
+          name: item.name || '',
+          quantity: item.quantity,
+          total: item.total ?? null,
+        })),
+        items: updatedItems.map((item) => ({
+          productId: item.productId,
+          name: item.name || '',
+          quantity: item.quantity,
+          total: item.total ?? null,
+        })),
+      });
+    }
+
+    await db.collection('returns').doc(returnId).update(updatePayload);
+
+    if (isCollectedCorrection) {
+      try {
+        if (returnData.mongoCollectionSyncStatus === 'synced') {
+          await applyCollectedReturnQuantityCorrection(
+            returnData.outletId,
+            currentItems,
+            updatedItems,
+            returnData.tenantId,
+          );
+        } else {
+          await subtractCollectedReturnItemsFromOutletProducts(
+            returnData.outletId,
+            updatedItems,
+            returnData.tenantId,
+          );
+          await db.collection('returns').doc(returnId).update({
+            mongoCollectionSyncAt: admin.firestore.FieldValue.serverTimestamp(),
+            mongoCollectionSyncStatus: 'synced',
+          });
+        }
+      } catch (stockError) {
+        console.error(
+          `Return ${returnId} quantity corrected but stock sync failed:`,
+          stockError,
+        );
+      }
+
+      const collectedDateKey =
+        toIstDateKeyFromValue(returnData.collectedDate) || getTodayIstDateStr();
+      await recastOutletClosingBalancesNow(db, returnData.outletId, collectedDateKey);
+    }
 
     // Fetch and return the updated return order
     const updatedReturnDoc = await db.collection('returns').doc(returnId).get();
     const updatedReturnData = updatedReturnDoc.data();
 
     res.status(200).json({ 
-      message: 'Return order items updated successfully',
+      message: isCollectedCorrection
+        ? 'Collected return corrected and balances recalculated'
+        : 'Return order items updated successfully',
       id: updatedReturnDoc.id,
       ...updatedReturnData
     });
